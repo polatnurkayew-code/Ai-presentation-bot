@@ -76,7 +76,6 @@ function wrapBrowserLifecycle(browser, closeTimeoutMs = CLOSE_TIMEOUT_MS) {
         Promise.resolve().then(() => origClose()).catch(() => {}),
         new Promise((resolve) => {
           timer = setTimeout(resolve, closeTimeoutMs);
-          if (timer.unref) timer.unref();
         }),
       ]);
     } finally {
