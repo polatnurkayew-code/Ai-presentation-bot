@@ -1454,6 +1454,24 @@ async function notifyQuizHost({ chatId, players, hostUrl, nudge }) {
   });
 }
 
+const TMP_OWN_RE = /^(?:slides-|puppeteer_dev_chrome_profile-|presentation-|speech-|template-)/;
+const TMP_RETENTION_MS = 6 * 3600 * 1000;
+
+function removeOldTmpFiles(cutoff) {
+  let n = 0;
+  let entries = [];
+  const tmpRoot = require('os').tmpdir();
+  try { entries = fs.readdirSync(tmpRoot); } catch { return 0; }
+  for (const name of entries) {
+    if (!TMP_OWN_RE.test(name)) continue;
+    const p = path.join(tmpRoot, name);
+    try {
+      if (fs.statSync(p).mtimeMs < cutoff) { fs.rmSync(p, { recursive: true, force: true }); n++; }
+    } catch {}
+  }
+  return n;
+}
+
 let cleanupRunning = false;
 async function runCleanup() {
   if (cleanupRunning) return;
@@ -1465,7 +1483,8 @@ async function runCleanup() {
     if (quizzes) console.log(`[Cleanup] мерзімі біткен квиз: ${quizzes}`);
     const files = removeOldFiles(JOBS_DIR, cutoff, new Set(['_ref', '_mat']))
       + removeOldFiles(REF_DIR, cutoff)
-      + removeOldFiles(MATERIAL_DIR, cutoff);
+      + removeOldFiles(MATERIAL_DIR, cutoff)
+      + removeOldTmpFiles(Date.now() - TMP_RETENTION_MS);
     if (jobs || files) console.log(`[Cleanup] өшірілді: ${jobs} жұмыс (базадан), ${files} файл/папка (${RETENTION_MS / 3600000} сағаттан ескі)`);
   } finally {
     cleanupRunning = false;

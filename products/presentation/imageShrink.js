@@ -13,9 +13,17 @@ const STEPS = [[1920, 0.86], [1920, 0.74], [1600, 0.72]];
 let browserP = null;
 let idleTimer = null;
 let users = 0;
+let releaserRegistered = false;
 
 function getBrowser() {
   clearTimeout(idleTimer);
+  if (!releaserRegistered) {
+    releaserRegistered = true;
+    const { registerIdleReleaser } = require('./renderer');
+    if (typeof registerIdleReleaser === 'function') {
+      registerIdleReleaser(() => (users === 0 && browserP ? closeShrinker() : null));
+    }
+  }
   if (!browserP) {
     browserP = require('./renderer').launchBrowser(require('puppeteer'));
     browserP.then((b) => b.on('disconnected', () => { browserP = null; })).catch(() => { browserP = null; });

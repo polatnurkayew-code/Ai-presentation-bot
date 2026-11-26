@@ -11,11 +11,119 @@ const { placeDecor } = require('./design/decor');
 const SLIDE_W = 1920;
 const SLIDE_H = 1080;
 
-const LAUNCH_ARGS = ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', '--disable-gpu'];
+const LAUNCH_ARGS = [
+  '--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', '--disable-gpu',
+  '--disable-extensions', '--disable-background-networking', '--disable-default-apps',
+  '--disable-sync', '--no-first-run', '--mute-audio',
+];
+
+const CLOSE_TIMEOUT_MS = 5000;
+const LAUNCH_TIMEOUT_MS = 60_000;
+const PROTOCOL_TIMEOUT_MS = 180_000;
+
+let activeBrowsers = 0;
+const waitQueue = [];
+const idleReleasers = new Set();
+let lastGoodChrome = null;
+
+function maxChrome() {
+  return Math.max(1, parseInt(process.env.MAX_CHROME_BROWSERS || '2', 10) || 2);
+}
+
+/** Бос тұрған кэш-браузерді (мыс. imageShrink) жад/слот керек кезде бірден жабуға тіркеу. */
+function registerIdleReleaser(fn) {
+  if (typeof fn === 'function') idleReleasers.add(fn);
+  return () => idleReleasers.delete(fn);
+}
+
+async function acquireSlot() {
+  if (activeBrowsers >= maxChrome()) {
+    for (const fn of [...idleReleasers]) {
+      try { await fn(); } catch {}
+    }
+  }
+  if (activeBrowsers < maxChrome()) {
+    activeBrowsers += 1;
+    return;
+  }
+  await new Promise((resolve) => waitQueue.push(resolve));
+}
+
+function releaseSlot() {
+  if (waitQueue.length > 0 && activeBrowsers <= maxChrome()) {
+    const next = waitQueue.shift();
+    if (next) { next(); return; }
+  }
+  activeBrowsers = Math.max(0, activeBrowsers - 1);
+}
+
+/** Браузер жабылғанда CDP ілініп қалса — 5с кейін SIGKILL беріп, зомби процесс қалдырмайды. */
+function wrapBrowserLifecycle(browser, closeTimeoutMs = CLOSE_TIMEOUT_MS) {
+  let released = false;
+  const release = () => {
+    if (released) return;
+    released = true;
+    releaseSlot();
+  };
+  if (typeof browser.once === 'function') browser.once('disconnected', release);
+  else if (typeof browser.on === 'function') browser.on('disconnected', release);
+
+  const origClose = typeof browser.close === 'function' ? browser.close.bind(browser) : async () => {};
+  browser.close = async () => {
+    let timer = null;
+    try {
+      await Promise.race([
+        Promise.resolve().then(() => origClose()).catch(() => {}),
+        new Promise((resolve) => {
+          timer = setTimeout(resolve, closeTimeoutMs);
+          if (timer.unref) timer.unref();
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+      try {
+        const proc = typeof browser.process === 'function' ? browser.process() : null;
+        if (proc && proc.exitCode === null && proc.signalCode === null && typeof proc.kill === 'function') {
+          proc.kill('SIGKILL');
+        }
+      } catch {}
+      release();
+    }
+  };
+  return browser;
+}
+
+function memTag() {
+  const m = process.memoryUsage();
+  return `rss=${Math.round(m.rss / 1048576)}MB heap=${Math.round(m.heapUsed / 1048576)}MB chrome=${activeBrowsers}/${maxChrome()}`;
+}
+
+function installChromeAsync(cwd) {
+  return new Promise((resolve, reject) => {
+    const { spawn } = require('child_process');
+    const child = spawn('npx', ['--yes', 'puppeteer', 'browsers', 'install', 'chrome'], {
+      cwd, stdio: 'pipe',
+    });
+    let errTail = '';
+    if (child.stderr) child.stderr.on('data', (c) => { errTail = (errTail + c).slice(-300); });
+    const timer = setTimeout(() => {
+      try { child.kill('SIGKILL'); } catch {}
+      reject(new Error('install timeout'));
+    }, 180_000);
+    if (timer.unref) timer.unref();
+    child.on('error', (e) => { clearTimeout(timer); reject(e); });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      if (code === 0) resolve();
+      else reject(new Error(`exit ${code}${errTail ? ': ' + errTail.trim().split('\n')[0] : ''}`));
+    });
+  });
+}
 
 /** Chrome-ды табу: env → puppeteer өз жолы → екі кэш папкасы (жоба/.cache және ~/.cache) → жүйелік Chromium. */
 function findChrome(puppeteer) {
   const out = [];
+  if (lastGoodChrome) out.push(lastGoodChrome);
   if (process.env.PUPPETEER_EXECUTABLE_PATH) out.push(process.env.PUPPETEER_EXECUTABLE_PATH);
   try { out.push(puppeteer.executablePath()); } catch {}
   const roots = [
@@ -38,33 +146,55 @@ function findChrome(puppeteer) {
 }
 
 let installTried = false;
-async function launchBrowser(puppeteer) {
+async function launchBrowser(puppeteer, opts = {}) {
+  await acquireSlot();
   const errors = [];
   const tryLaunch = async (executablePath) => {
-    try { return await puppeteer.launch({ headless: 'new', executablePath, args: LAUNCH_ARGS }); }
-    catch (e) { errors.push(`${executablePath || 'default'}: ${String(e.message).split('\n')[0]}`); return null; }
-  };
-  for (const p of findChrome(puppeteer)) {
-    const b = await tryLaunch(p);
-    if (b) return b;
-  }
-  // Chrome мүлде жоқ — бір рет өзіміз жүктеп көреміз (Railway-де желі бар)
-  if (!installTried) {
-    installTried = true;
-    console.log('[Render] Chrome табылмады — жүктеп жатырмыз (npx puppeteer browsers install chrome)...');
     try {
-      require('child_process').execSync('npx --yes puppeteer browsers install chrome', {
-        cwd: path.join(__dirname, '..', '..'), stdio: 'pipe', timeout: 300000,
+      const b = await puppeteer.launch({
+        headless: 'new',
+        executablePath,
+        args: LAUNCH_ARGS,
+        timeout: LAUNCH_TIMEOUT_MS,
+        protocolTimeout: PROTOCOL_TIMEOUT_MS,
       });
-      for (const p of findChrome(puppeteer)) {
-        const b = await tryLaunch(p);
-        if (b) return b;
-      }
-    } catch (e) { errors.push('install: ' + String(e.message).split('\n')[0]); }
+      lastGoodChrome = executablePath;
+      return wrapBrowserLifecycle(b, opts.closeTimeoutMs || CLOSE_TIMEOUT_MS);
+    } catch (e) {
+      errors.push(`${executablePath || 'default'}: ${String(e.message).split('\n')[0]}`);
+      return null;
+    }
+  };
+  try {
+    const candidates = typeof opts._findChrome === 'function' ? opts._findChrome() : findChrome(puppeteer);
+    for (const p of candidates) {
+      const b = await tryLaunch(p);
+      if (b) return b;
+    }
+    // Chrome бинарнигі дискте МҮЛДЕ табылмаса ғана жүктейміз (бар болып іске қосылмаса немесе node --test кезінде — жүктемейміз)
+    const allowAutoInstall = typeof opts._install === 'function' || (!process.env.NODE_TEST_CONTEXT && process.platform === 'linux');
+    if (candidates.length === 0 && !installTried && allowAutoInstall) {
+      installTried = true;
+      console.log('[Render] Chrome табылмады — жүктеп жатырмыз (npx puppeteer browsers install chrome)...');
+      try {
+        const installer = typeof opts._install === 'function' ? opts._install : () => installChromeAsync(path.join(__dirname, '..', '..'));
+        await installer();
+        const after = typeof opts._findChrome === 'function' ? opts._findChrome() : findChrome(puppeteer);
+        for (const p of after) {
+          const b = await tryLaunch(p);
+          if (b) return b;
+        }
+      } catch (e) { errors.push('install: ' + String(e.message).split('\n')[0]); }
+    }
+    releaseSlot();
+    const msg = 'Chrome іске қосылмады: ' + errors.join(' | ');
+    console.log(`[Render] ❌ ${msg} (${memTag()})`); // info деңгейінде де көрінсін
+    throw new Error(msg);
+  } catch (e) {
+    // tryLaunch ішінде releaseSlot шақырылмаған тосын қате болса да слот босасын
+    if (!e || !String(e.message || '').startsWith('Chrome іске қосылмады:')) releaseSlot();
+    throw e;
   }
-  const msg = 'Chrome іске қосылмады: ' + errors.join(' | ');
-  console.log('[Render] ❌ ' + msg); // info деңгейінде де көрінсін
-  throw new Error(msg);
 }
 
 /**
@@ -77,7 +207,6 @@ async function launchBrowser(puppeteer) {
  */
 async function renderHtmlToPngs(htmlPath) {
   const puppeteer = require('puppeteer');
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'slides-'));
   const pngPaths = [];
   const bgPaths = [];      // мәтінсіз фон (өңделетін PPTX үшін)
   const textLayers = [];   // әр слайдтың мәтін блоктары (орны, жолдары, стилі)
@@ -85,6 +214,7 @@ async function renderHtmlToPngs(htmlPath) {
   const bgLeaks = [];       // PPTX фонында жасырылмай қалған мәтін (болмауы керек)
 
   const browser = await launchBrowser(puppeteer);
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'slides-'));
 
   try {
     const page = await browser.newPage();
@@ -252,6 +382,9 @@ async function renderHtmlToPngs(htmlPath) {
       textLayers.push(layer);
       bgPaths.push(bgPath);
     }
+  } catch (err) {
+    try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
+    throw err;
   } finally {
     await browser.close();
   }
@@ -259,4 +392,13 @@ async function renderHtmlToPngs(htmlPath) {
   return { pngPaths, bgPaths, textLayers, tmpDir, overflowWarnings, bgLeaks };
 }
 
-module.exports = { renderHtmlToPngs, launchBrowser };
+module.exports = {
+  renderHtmlToPngs,
+  launchBrowser,
+  registerIdleReleaser,
+  _internals: {
+    getActiveCount: () => activeBrowsers,
+    getLastGoodChrome: () => lastGoodChrome,
+    resetState: () => { lastGoodChrome = null; installTried = false; },
+  },
+};
