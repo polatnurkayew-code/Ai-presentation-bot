@@ -496,7 +496,10 @@ async function confirmPendingReceipt(chatId, credits, source, receiptNo = null) 
   }
   logEvent(chatId, 'paid').catch(() => {});
   const payRef = receiptNo ? `r:${receiptNo}` : `m:${chatId}:${Date.now()}`;
-  logPayment(chatId, paid, credits, payRef).catch((e) => console.warn('[Pay] log failed', e.message));
+  // receiptNo болса applyReceipt өзі receipts кестесіне жазды; logPayment тек нөмірсіз қолмен растауда керек
+  if (!receiptNo) {
+    logPayment(chatId, paid, credits, payRef).catch((e) => console.warn('[Pay] log failed', e.message));
+  }
   await payPartnerCommission(chatId, paid, payRef);
 
   const lang = await UL.langOf(chatId);

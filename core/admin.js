@@ -11,6 +11,16 @@ const DAY = 86400e3;
 const userName = (u) => (u ? (u.name || (u.username ? '@' + u.username : '') || u.chat_id) : '');
 const userSource = (u) => (u ? u.source || (u.referred_by ? 'ref' : 'direct') : 'direct');
 
+/** Бұрынғы дубликаттарды сүзу: applyReceipt('123') + logPayment('r:123') қатар жазылғанда r:123-ті алып тастаймыз */
+function dedupeReceipts(receipts) {
+  const list = receipts || [];
+  const plain = new Set(list.map((r) => String(r.receipt_no || '')));
+  return list.filter((r) => {
+    const no = String(r.receipt_no || '');
+    return !(no.startsWith('r:') && plain.has(no.slice(2)));
+  });
+}
+
 /** Жұмыс → соңғы баға */
 function ratingsByJob(feedback) {
   const m = new Map();
@@ -33,7 +43,7 @@ function overview(data, { days = 14, now = Date.now() } = {}) {
     d.gens += 1; if (g.free) d.free += 1; if (g.status === 'failed') d.failed += 1;
     d.cost += Number(g.cost_tg) || 0;
   });
-  (data.receipts || []).forEach((r) => { const d = by[dayOf(r.created_at)]; if (d) { d.revenue += Number(r.amount) || 0; d.payments += 1; } });
+  dedupeReceipts(data.receipts).forEach((r) => { const d = by[dayOf(r.created_at)]; if (d) { d.revenue += Number(r.amount) || 0; d.payments += 1; } });
   (data.feedback || []).forEach((f) => { const d = by[dayOf(f.created_at)]; if (d && f.rating) { d.rSum += f.rating; d.rN += 1; } });
   const series = keys.map((k) => ({ day: k, ...by[k], cost: Math.round(by[k].cost), rating: by[k].rN ? Math.round((by[k].rSum / by[k].rN) * 10) / 10 : null }));
 
@@ -79,7 +89,7 @@ function enrichUsers(data) {
     const x = gens.get(g.chat_id) || { n: 0, last: 0 };
     x.n += 1; x.last = Math.max(x.last, g.created_at || 0); gens.set(g.chat_id, x);
   });
-  (data.receipts || []).forEach((r) => paid.set(r.chat_id, (paid.get(r.chat_id) || 0) + (Number(r.amount) || 0)));
+  dedupeReceipts(data.receipts).forEach((r) => paid.set(r.chat_id, (paid.get(r.chat_id) || 0) + (Number(r.amount) || 0)));
   (data.feedback || []).forEach((f) => {
     const cur = rated.get(f.chat_id);
     if (f.rating && (!cur || (f.created_at || 0) > cur.at)) rated.set(f.chat_id, { rating: f.rating, at: f.created_at || 0 });
@@ -136,7 +146,7 @@ function gensList(data, { filter = 'all', limit = 50, offset = 0 } = {}) {
 /** Төлемдер (авто чек + қолмен расталған) */
 function paymentsList(data, { limit = 100 } = {}) {
   const users = new Map((data.users || []).map((u) => [u.chat_id, u]));
-  const list = (data.receipts || []).map((r) => ({
+  const list = dedupeReceipts(data.receipts).map((r) => ({
     ref: r.receipt_no, chatId: r.chat_id, name: userName(users.get(r.chat_id)) || r.chat_id,
     amount: Number(r.amount) || 0, credits: Number(r.credits) || 0, kind: r.status === 'manual' ? 'қолмен' : 'чек', createdAt: r.created_at || null,
   })).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));

@@ -83,6 +83,17 @@ test('payments + user detail', () => {
   assert.strictEqual(A.userDetail(d, 'nope'), null);
 });
 
+test('payments: legacy r:<no> duplicate next to <no> is deduplicated everywhere', () => {
+  const d = sample();
+  d.receipts.push({ receipt_no: 'r:r1', chat_id: '1', amount: 250, credits: 1, status: 'manual', created_at: NOW - 5 * H });
+  const p = A.paymentsList(d);
+  assert.deepStrictEqual([p.total, p.sum], [2, 750]);
+  const o = A.overview(d, { days: 7, now: NOW });
+  assert.deepStrictEqual([o.today.revenue, o.today.payments, o.week.revenue], [250, 1, 750]);
+  const u1 = A.usersList(d, { q: '1', now: NOW }).items[0];
+  assert.strictEqual(u1.paidSum, 750);
+});
+
 test('json db: gen log, manual payment, profile → adminData', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'adm-'));
   process.env.DB_FILE = path.join(dir, 'db.json');
